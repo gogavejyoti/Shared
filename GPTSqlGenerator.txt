@@ -1,96 +1,2188 @@
-using System;
-using System.Net.Http;
-using System.Net.Http.Headers;
-using System.Text;
-using System.Threading.Tasks;
+USE [RPDB]
+GO
+/****** Object:  StoredProcedure [dbo].[RP_AddCustomReport]    Script Date: 11/30/2026 9:20:11 PM ******/
+SET ANSI_NULLS ON
+GO
+SET QUOTED_IDENTIFIER ON
+GO
 
-public class GptSqlGenerator
-{
-    private static readonly string apiKey = "YOUR_OPENAI_API_KEY"; // or Azure API key
-    private static readonly string endpoint = "https://api.openai.com/v1/chat/completions"; // or Azure endpoint
-    private static readonly string model = "gpt-4"; // Or Azure deployment name like "gpt-4"
+CREATE PROCEDURE [dbo].[RP_AddCustomReport]
+    @ReportName NVARCHAR(255),
+    @CreatedBy NVARCHAR(100),
+    @Sources dbo.udt_CustomReportSource READONLY,
+    @CustomSheets dbo.udt_CustomReportSheet READONLY,
+    @NewReportId INT OUTPUT
+AS
+BEGIN
+    SET NOCOUNT ON;
+    
+    BEGIN TRY
+        BEGIN TRANSACTION;
 
-    public static async Task<string> GenerateSqlAsync(string userPrompt)
-    {
-        using var client = new HttpClient();
-        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
+        -- 1. Insert Master Record
+        INSERT INTO dbo.RP_CustomReport (ReportName, CreatedBy, CreatedDate, IsActive)
+        VALUES (@ReportName, @CreatedBy, GETDATE(), 1);
 
-        var systemPrompt = @"You are an AI-powered SQL generator that translates natural language queries into valid Microsoft SQL Server SELECT queries.
+        -- Capture the new ReportId
+        SET @NewReportId = SCOPE_IDENTITY();
 
-You must follow these strict instructions:
-- Only generate SELECT queries. Never write INSERT, UPDATE, DELETE, or DDL statements.
-- Use only the table: uvwVerticalSnapshotData.
-- Always include EndWeek filtering unless the query is for month-level data.
-- Always apply aggregation.
-- Use correct GROUP BY for all non-aggregated fields.
-- Always include `FORMAT(EndWeek, 'dd-MMM-yy') AS EndWeek` in output.
-- For monthly aggregation, include `FORMAT(EndWeek, 'MMM-yy') AS YearMonth`, and add `YEAR(EndWeek) AS DateYearFilter`, `MONTH(EndWeek) AS DateMonthFilter` in subqueries for sorting.
-- If no date is mentioned, apply `EndWeek = (SELECT MAX(EndWeek) FROM uvwVerticalSnapshotData WHERE <filters>)`.
-- If IsMonthlyVersion = 1 is required, include it when month/quarter/year is mentioned.
-- Use AVG for % metrics, SUM for FTE values in weekly; SUM(inner) + AVG(outer) for monthly.
-- Use CASE WHEN to avoid divide-by-zero for derived fields.
-- Use AccountType = 0 when calculating OTF, OTH, HTF, HTS, HTO.
-- Use HAVING clause for outlier checks (over/under targets).
-- Handle all synonyms like: 'deficit' = negative delta, 'under target' = value < target.
-- Return a JSON output like:
-  {
-    ""IsError"": false,
-    ""SQLQuery"": ""..."",
-    ""message"": """"
-  }";
+        -- 2. Insert Linked Sources
+        IF EXISTS (SELECT 1 FROM @Sources)
+        BEGIN
+            INSERT INTO dbo.RP_CustomReportSource (ReportId, RPPlanId, SheetName)
+            SELECT @NewReportId, RPPlanId, SheetName
+            FROM @Sources;
+        END
 
-        var fewShotExamples = new[]
-        {
-            new {
-                role = "user",
-                content = "Show me Shrinkage for all accounts"
-            },
-            new {
-                role = "assistant",
-                content = @"{
-  ""IsError"": false,
-  ""SQLQuery"": ""SELECT EndWeek AS DateWeekFilter, FORMAT(EndWeek, 'dd-MMM-yy') AS EndWeek, Account, AVG(CASE WHEN FTEAvailable = 0 THEN NULL ELSE ShrinkagePercentage * FTEAvailable / FTEAvailable END) AS ShrinkagePercentage FROM uvwVerticalSnapshotData WHERE EndWeek = (SELECT MAX(EndWeek) FROM uvwVerticalSnapshotData) GROUP BY EndWeek, Account ORDER BY DateWeekFilter"",
-  ""message"": """"
-}"
-            },
-            new {
-                role = "user",
-                content = "Show me Attrition by Geo 'US'"
-            },
-            new {
-                role = "assistant",
-                content = @"{
-  ""IsError"": false,
-  ""SQLQuery"": ""SELECT EndWeek AS DateWeekFilter, FORMAT(EndWeek, 'dd-MMM-yy') AS EndWeek, Geo, AVG(CASE WHEN FTEAvailable = 0 THEN NULL ELSE AttritionPercentage * FTEAvailable / FTEAvailable END) AS AttritionPercentage FROM uvwVerticalSnapshotData WHERE Geo = 'US' AND EndWeek = (SELECT MAX(EndWeek) FROM uvwVerticalSnapshotData WHERE Geo = 'US') GROUP BY EndWeek, Geo ORDER BY DateWeekFilter"",
-  ""message"": """"
-}"
-            },
-            new {
-                role = "user",
-                content = userPrompt
-            }
-        };
+        -- 3. Insert Custom User Sheets
+        IF EXISTS (SELECT 1 FROM @CustomSheets)
+        BEGIN
+            INSERT INTO dbo.RP_CustomReportSheet (ReportId, SheetName, SheetData, SheetOrder)
+            SELECT @NewReportId, SheetName, SheetData, SheetOrder
+            FROM @CustomSheets;
+        END
 
-        var request = new
-        {
-            model = model,
-            messages = new object[]
-            {
-                new { role = "system", content = systemPrompt },
-                fewShotExamples[0],
-                fewShotExamples[1],
-                fewShotExamples[2],
-                fewShotExamples[3],
-                fewShotExamples[4]
-            },
-            temperature = 0.0,
-            max_tokens = 1500
-        };
+        COMMIT TRANSACTION;
+    END TRY
+    BEGIN CATCH
+        IF @@TRANCOUNT > 0
+            ROLLBACK TRANSACTION;
+            
+        -- Throw the error to the calling application
+        DECLARE @ErrorMessage NVARCHAR(4000) = ERROR_MESSAGE();
+        DECLARE @ErrorSeverity INT = ERROR_SEVERITY();
+        DECLARE @ErrorState INT = ERROR_STATE();
+        RAISERROR(@ErrorMessage, @ErrorSeverity, @ErrorState);
+    END CATCH
+END
+GO
+/****** Object:  StoredProcedure [dbo].[RP_CloneCustomReport]    Script Date: 11/30/2026 9:20:11 PM ******/
+SET ANSI_NULLS ON
+GO
+SET QUOTED_IDENTIFIER ON
+GO
+CREATE PROCEDURE [dbo].[RP_CloneCustomReport]
+    @OriginalReportId INT,
+    @NewReportName NVARCHAR(250),
+	@CreatedBy NVARCHAR(25),
+	@NewReportId INT OUTPUT
+AS
+BEGIN
+    SET NOCOUNT ON;
 
-        var json = System.Text.Json.JsonSerializer.Serialize(request);
-        var content = new StringContent(json, Encoding.UTF8, "application/json");
+    BEGIN TRY
+        BEGIN TRANSACTION;
 
-        var response = await client.PostAsync(endpoint, content);
-        return await response.Content.ReadAsStringAsync();
-    }
-}
+        -- 1. Clone the Main Report Header
+        -- (Replace 'Vertical' or other specific columns if your table has more)
+        INSERT INTO RP_CustomReport (ReportName, CreatedBy, CreatedDate, IsActive)
+        SELECT 
+            @NewReportName, 
+            @CreatedBy, 
+            GETUTCDATE(), 
+            1
+        FROM RP_CustomReport 
+        WHERE ReportId = @OriginalReportId;
+
+        -- Capture the ID of the newly created report
+        SET @NewReportId = SCOPE_IDENTITY();
+
+        -- 2. Clone the Plan/Group Mappings
+        -- (Adjust 'RP_CustomReportMapping' to match your actual mapping table name)
+        INSERT INTO RP_CustomReportSource (ReportId,RPPlanId, SheetName)
+        SELECT 
+            @NewReportId, 
+            RPPlanId, 
+            SheetName
+        FROM RP_CustomReportSource 
+        WHERE ReportId = @OriginalReportId;
+
+        -- 3. Clone the entire Luckysheet Canvas Snapshot (Data & Formulas)
+        INSERT INTO RP_CustomReportSheet (ReportId, SheetName, SheetData, CreatedDate)
+        SELECT 
+            @NewReportId, 
+            SheetName, 
+            SheetData, 
+            GETUTCDATE()
+        FROM RP_CustomReportSheet 
+        WHERE ReportId = @OriginalReportId;
+
+        COMMIT TRANSACTION;
+
+        -- Return the new Report ID so the frontend can redirect the user to it
+        SELECT @NewReportId AS NewReportId;
+
+    END TRY
+    BEGIN CATCH
+        IF @@TRANCOUNT > 0
+            ROLLBACK TRANSACTION;
+        THROW;
+    END CATCH
+END
+GO
+/****** Object:  StoredProcedure [dbo].[RP_CreateAuditChecklist]    Script Date: 11/30/2026 9:20:11 PM ******/
+SET ANSI_NULLS ON
+GO
+SET QUOTED_IDENTIFIER ON
+GO
+CREATE PROCEDURE [dbo].[RP_CreateAuditChecklist]
+	@Vertical NVARCHAR(200),
+	@Account NVARCHAR(200)
+AS
+BEGIN
+	Declare @NewPlanId INT
+	INSERT INTO RP_Plans
+	([Name],
+	Vertical,
+	Account,
+	WeekStart,
+	PlanFrom,
+	PlanTo,
+	SOTracker,
+	AssumptionSheet,
+	CreatedAt,
+	UpdatedAt,
+	CreatedBy,
+	UpdatedBy,
+	CopiedFrom,
+	IsActive,
+	GroupName,
+	ReportingMode,
+	WeekCommencing,
+	DetailUpdatedAt,
+	DetailUpdatedBy,
+	IsLocked,
+	LockedChangedBy,
+	IsHide,
+	IsDemoAccount,
+	IsCalcChainStable,
+	IsRPAuditTemplate)
+	Select 
+	[Name],
+	@Vertical,
+	@Account,
+	WeekStart,
+	PlanFrom,
+	PlanTo,
+	SOTracker,
+	AssumptionSheet,
+	CreatedAt,
+	UpdatedAt,
+	CreatedBy,
+	UpdatedBy,
+	CopiedFrom,
+	IsActive,
+	GroupName,
+	ReportingMode,
+	WeekCommencing,
+	DetailUpdatedAt,
+	DetailUpdatedBy,
+	IsLocked,
+	LockedChangedBy,
+	IsHide,
+	IsDemoAccount,
+	IsCalcChainStable,
+	1
+	from RP_Plans Where RPPlanId=1758
+	SET @NewPlanId = SCOPE_IDENTITY();
+	IF @Vertical='Travel'
+	BEGIN
+	INSERT INTO RP_PlanSheets_Travel 
+	(
+	RPPlanId,
+	RPLobId,
+	[Name],
+	[Type],
+	CreatedAt,
+	UpdatedAt,
+	CreatedBy,
+	UpdatedBy,
+	IsActive,
+	JsonData
+	)
+	Select 
+	@NewPlanId,
+	RPLobId,
+	[Name],
+	[Type],
+	CreatedAt,
+	UpdatedAt,
+	CreatedBy,
+	UpdatedBy,
+	IsActive,
+	JsonData
+	from RP_PlanSheets_Travel Where RPPlanId=1758
+	END
+	ELSE IF @Vertical='BankFinance'
+	BEGIN
+	INSERT INTO RP_PlanSheets_BankFinance 
+	(
+	RPPlanId,
+	RPLobId,
+	[Name],
+	[Type],
+	CreatedAt,
+	UpdatedAt,
+	CreatedBy,
+	UpdatedBy,
+	IsActive,
+	JsonData
+	)
+	Select 
+	@NewPlanId,
+	RPLobId,
+	[Name],
+	[Type],
+	CreatedAt,
+	UpdatedAt,
+	CreatedBy,
+	UpdatedBy,
+	IsActive,
+	JsonData
+	from RP_PlanSheets_Travel Where RPPlanId=1758
+	END
+	ELSE IF @Vertical='Insurance'
+	BEGIN
+	INSERT INTO RP_PlanSheets_Insurance 
+	(
+	RPPlanId,
+	RPLobId,
+	[Name],
+	[Type],
+	CreatedAt,
+	UpdatedAt,
+	CreatedBy,
+	UpdatedBy,
+	IsActive,
+	JsonData
+	)
+	Select 
+	@NewPlanId,
+	RPLobId,
+	[Name],
+	[Type],
+	CreatedAt,
+	UpdatedAt,
+	CreatedBy,
+	UpdatedBy,
+	IsActive,
+	JsonData
+	from RP_PlanSheets_Travel Where RPPlanId=1758
+	END
+	ELSE IF @Vertical='Healthcare'
+	BEGIN
+	INSERT INTO RP_PlanSheets_Healthcare 
+	(
+	RPPlanId,
+	RPLobId,
+	[Name],
+	[Type],
+	CreatedAt,
+	UpdatedAt,
+	CreatedBy,
+	UpdatedBy,
+	IsActive,
+	JsonData
+	)
+	Select 
+	@NewPlanId,
+	RPLobId,
+	[Name],
+	[Type],
+	CreatedAt,
+	UpdatedAt,
+	CreatedBy,
+	UpdatedBy,
+	IsActive,
+	JsonData
+	from RP_PlanSheets_Travel Where RPPlanId=1758
+	END
+	ELSE IF @Vertical='Amazon'
+	BEGIN
+	INSERT INTO RP_PlanSheets_Amazon 
+	(
+	RPPlanId,
+	RPLobId,
+	[Name],
+	[Type],
+	CreatedAt,
+	UpdatedAt,
+	CreatedBy,
+	UpdatedBy,
+	IsActive,
+	JsonData
+	)
+	Select 
+	@NewPlanId,
+	RPLobId,
+	[Name],
+	[Type],
+	CreatedAt,
+	UpdatedAt,
+	CreatedBy,
+	UpdatedBy,
+	IsActive,
+	JsonData
+	from RP_PlanSheets_Travel Where RPPlanId=1758
+	END
+	ELSE IF @Vertical='CME'
+	BEGIN
+	INSERT INTO RP_PlanSheets_CME 
+	(
+	RPPlanId,
+	RPLobId,
+	[Name],
+	[Type],
+	CreatedAt,
+	UpdatedAt,
+	CreatedBy,
+	UpdatedBy,
+	IsActive,
+	JsonData
+	)
+	Select 
+	@NewPlanId,
+	RPLobId,
+	[Name],
+	[Type],
+	CreatedAt,
+	UpdatedAt,
+	CreatedBy,
+	UpdatedBy,
+	IsActive,
+	JsonData
+	from RP_PlanSheets_Travel Where RPPlanId=1758
+	END
+	ELSE IF @Vertical='Retail'
+	BEGIN
+	INSERT INTO RP_PlanSheets_Retail 
+	(
+	RPPlanId,
+	RPLobId,
+	[Name],
+	[Type],
+	CreatedAt,
+	UpdatedAt,
+	CreatedBy,
+	UpdatedBy,
+	IsActive,
+	JsonData
+	)
+	Select 
+	@NewPlanId,
+	RPLobId,
+	[Name],
+	[Type],
+	CreatedAt,
+	UpdatedAt,
+	CreatedBy,
+	UpdatedBy,
+	IsActive,
+	JsonData
+	from RP_PlanSheets_Travel Where RPPlanId=1758
+	END
+	ELSE IF @Vertical='Technology'
+	BEGIN
+	INSERT INTO RP_PlanSheets_Technology 
+	(
+	RPPlanId,
+	RPLobId,
+	[Name],
+	[Type],
+	CreatedAt,
+	UpdatedAt,
+	CreatedBy,
+	UpdatedBy,
+	IsActive,
+	JsonData
+	)
+	Select 
+	@NewPlanId,
+	RPLobId,
+	[Name],
+	[Type],
+	CreatedAt,
+	UpdatedAt,
+	CreatedBy,
+	UpdatedBy,
+	IsActive,
+	JsonData
+	from RP_PlanSheets_Travel Where RPPlanId=1758
+	END
+END
+
+
+GO
+/****** Object:  StoredProcedure [dbo].[RP_CreateStandardTemplate]    Script Date: 11/30/2026 9:20:11 PM ******/
+SET ANSI_NULLS ON
+GO
+SET QUOTED_IDENTIFIER ON
+GO
+CREATE PROCEDURE [dbo].[RP_CreateStandardTemplate]
+	@Vertical NVARCHAR(200),
+	@Account NVARCHAR(200),
+	@GroupName VARCHAR(100),
+	@PlanName  VARCHAR(100),
+	@CreatedBy NVARCHAR(20),
+	@TemplateType INT=NULL -- 0 FTE AND 1--Transaction
+AS
+BEGIN
+
+ SET NOCOUNT ON;
+  --EXEC [dbo].[RP_CreateStandardTemplate]  @Vertical ='Technology', @Account = 'Spotify', @GroupName ='Group', @PlanName  ='Test', @CreatedBy = 'goglaxmi',@TemplateType=0
+	--DECLARE @Vertical NVARCHAR(200)='Technology'
+	--DECLARE @Account NVARCHAR(200)='Spotify'
+	--DECLARE @GroupName VARCHAR(100)='Group'
+	--DECLARE @PlanName  VARCHAR(100)='Test1'
+	--DECLARE @CreatedBy NVARCHAR(20)='goglaxmi'
+
+
+    DECLARE @DefaultPlanId INT = 60;
+	DECLARE @RPPlanSheetId INT = 573;
+    DECLARE @NewPlanId INT;
+
+  IF @Account='Amazon' 
+	SET @RPPlanSheetId= 2813
+  ELSE IF @TemplateType = 1
+	SET @RPPlanSheetId= 2812
+  
+
+
+  INSERT INTO [dbo].RP_Plans ([Name],Vertical,Account,WeekStart,PlanFrom,PlanTo,SOTracker,AssumptionSheet,CreatedAt,UpdatedAt,CreatedBy,UpdatedBy,CopiedFrom,IsActive,GroupName, ReportingMode)
+  SELECT @PlanName,@Vertical,@Account,WeekStart,PlanFrom,PlanTo,SOTracker,AssumptionSheet,GETUTCDATE(),NULL,@CreatedBy,NULL,NULL,1,@GroupName, 0 FROM [dbo].RP_Plans WHERE RPPlanId=@DefaultPlanId
+
+  SET @NewPlanId = SCOPE_IDENTITY();
+  DECLARE @SQL NVARCHAR(MAX);
+
+
+  SET @SQL = 'INSERT INTO [dbo].[RP_PlanSheets_'+@Vertical+'] (RPPlanId,[Name],[Type],CreatedAt,CreatedBy,IsActive,JsonData)
+  SELECT @NewPlanId, [Name],[Type],GETUTCDATE(), @CreatedBy,1,JsonData FROM [dbo].[RP_PlanSheets_Travel] WHERE RPPlanId=@DefaultPlanId AND RPPlanSheetId=@RPPlanSheetId'
+  EXEC sp_executesql @SQL, N'@NewPlanId INT, @CreatedBy NVARCHAR(20), @DefaultPlanId INT, @RPPlanSheetId INT', @NewPlanId, @CreatedBy, @DefaultPlanId, @RPPlanSheetId;
+  
+  --SET @SQL = '
+  --INSERT INTO [dbo].RP_PlanSheetsValues_'+ @Vertical +' (RPPlanId,Geo,[Site],ProjectId,LOB,[Week],[Month])
+  --SELECT @NewPlanId, Geo,[Site],ProjectId,LOB,[Week],[Month] FROM [dbo].RP_PlanSheetsValues_Travel WHERE RPPlanId=@DefaultPlanId'
+  --EXEC sp_executesql @SQL, N'@NewPlanId INT, @DefaultPlanId INT', @NewPlanId, @DefaultPlanId;
+
+  --INSERT INTO [dbo].RP_SheetConfigs(RPPlanId,SheetName,ConfigJson,CreatedOn,Geo,Site,BillingModel,ProjectId,SheetType)
+  --SELECT @NewPlanId,SheetName,ConfigJson,CreatedOn,Geo,[Site],BillingModel,ProjectId,SheetType FROM [dbo].RP_SheetConfigs WHERE RPPlanId=@DefaultPlanId
+
+
+  SELECT @NewPlanId
+  --DELETE FROM [dbo].RP_PlanSheets_Travel WHERE RPPlanId=126
+  --DELETE FROM [dbo].RP_PlanSheetsValues_Travel WHERE RPPlanId=126
+  --DELETE FROM [dbo].RP_SheetConfigs WHERE RPPlanId=126
+  --DELETE FROM [dbo].RP_Plans WHERE RPPlanId=126
+
+
+
+
+  END
+
+
+
+GO
+/****** Object:  StoredProcedure [dbo].[RP_DeleteCustomReport]    Script Date: 11/30/2026 9:20:11 PM ******/
+SET ANSI_NULLS ON
+GO
+SET QUOTED_IDENTIFIER ON
+GO
+
+CREATE PROCEDURE [dbo].[RP_DeleteCustomReport]
+    @ReportId INT,
+    @ModifiedBy NVARCHAR(100)
+AS
+BEGIN
+    SET NOCOUNT ON;
+
+    UPDATE dbo.RP_CustomReport
+    SET IsActive = 0,
+        ModifiedBy = @ModifiedBy,
+        ModifiedDate = GETDATE()
+    WHERE ReportId = @ReportId;
+END
+GO
+/****** Object:  StoredProcedure [dbo].[RP_GetAccountSheets]    Script Date: 11/30/2026 9:20:11 PM ******/
+SET ANSI_NULLS ON
+GO
+SET QUOTED_IDENTIFIER ON
+GO
+CREATE PROCEDURE [dbo].[RP_GetAccountSheets]
+    @Account varchar(200),
+    @TableName NVARCHAR(128)
+AS
+BEGIN
+    SET NOCOUNT ON;
+	DECLARE @SQL NVARCHAR(MAX);
+	SET @SQL = N'
+	SELECT 
+		rp.GroupName,
+		rp.RPPlanId,
+		rp.[Name] AS PlanName,
+		rpv.[Name] AS SheetName
+	FROM ' + QUOTENAME(@TableName) + ' rpv
+	INNER JOIN dbo.RP_Plans rp 
+		ON rpv.RPPlanId = rp.RPPlanId
+	WHERE rp.Account = @Account
+	AND rp.IsActive = 1 AND IsRPAuditTemplate = 0 
+	ORDER BY ISNULL(rp.UpdatedAt, rp.CreatedAt) DESC;';
+	EXEC sp_executesql
+		@SQL,
+		N'@Account NVARCHAR(100)',
+		@Account = @Account;
+END
+GO
+/****** Object:  StoredProcedure [dbo].[RP_GetCustomReportById]    Script Date: 11/30/2026 9:20:11 PM ******/
+SET ANSI_NULLS ON
+GO
+SET QUOTED_IDENTIFIER ON
+GO
+CREATE PROCEDURE [dbo].[RP_GetCustomReportById]
+    @ReportId INT
+AS
+BEGIN
+    SET NOCOUNT ON;
+
+    -- Result Set 1: Master Report Info
+    SELECT 
+        ReportId,
+        ReportName,
+        CreatedBy,
+        CreatedDate
+    FROM 
+        dbo.RP_CustomReport
+    WHERE 
+        ReportId = @ReportId 
+        AND IsActive = 1;
+
+    -- Result Set 2: Linked Sources (Joined with RP_Plans for display names)
+    SELECT 
+        src.SourceId,
+        src.RPPlanId,
+        p.GroupName,
+        p.[Name] AS PlanName,
+        src.SheetName
+    FROM 
+        dbo.RP_CustomReportSource src
+    INNER JOIN 
+        dbo.RP_Plans p ON src.RPPlanId = p.RPPlanId
+    WHERE 
+        src.ReportId = @ReportId;
+
+    -- Result Set 3: User's Custom Sheets (includes the binary data)
+    SELECT 
+        SheetId,
+        SheetName,
+        SheetData,
+        SheetOrder
+    FROM 
+        dbo.RP_CustomReportSheet
+    WHERE 
+        ReportId = @ReportId
+    ORDER BY 
+        SheetOrder ASC;
+END
+GO
+/****** Object:  StoredProcedure [dbo].[RP_GetCustomReports]    Script Date: 11/30/2026 9:20:11 PM ******/
+SET ANSI_NULLS ON
+GO
+SET QUOTED_IDENTIFIER ON
+GO
+CREATE PROCEDURE [dbo].[RP_GetCustomReports] 
+@Account Varchar(100)
+AS
+BEGIN
+    SET NOCOUNT ON;
+
+    SELECT DISTINCT 
+        cr.ReportId,
+        cr.ReportName,
+        cr.CreatedBy,
+        cr.CreatedDate,
+        cr.ModifiedBy,
+        cr.ModifiedDate
+    FROM 
+        dbo.RP_CustomReport cr 
+		INNER JOIN dbo.RP_CustomReportSource cs ON cr.ReportId = cs.ReportId
+	INNER JOIN RP_Plans rp ON  cs.RPPlanId = rp.RPPlanId
+    WHERE 
+        cr.IsActive = 1 
+		AND rp.Account = @Account
+    ORDER BY 
+        CreatedDate DESC;
+END
+GO
+/****** Object:  StoredProcedure [dbo].[RP_GetCustomReportSheets]    Script Date: 11/30/2026 9:20:11 PM ******/
+SET ANSI_NULLS ON
+GO
+SET QUOTED_IDENTIFIER ON
+GO
+CREATE PROCEDURE [dbo].[RP_GetCustomReportSheets]
+    @ReportId INT
+AS
+BEGIN
+    SET NOCOUNT ON;
+	SELECT SheetName,SheetData FROM [dbo].RP_CustomReportSheet 
+	WHERE ReportId =  @ReportId
+END
+GO
+/****** Object:  StoredProcedure [dbo].[RP_GetCustomReportSourceSheets]    Script Date: 11/30/2026 9:20:11 PM ******/
+SET ANSI_NULLS ON
+GO
+SET QUOTED_IDENTIFIER ON
+GO
+CREATE PROCEDURE [dbo].[RP_GetCustomReportSourceSheets]
+    @ReportId INT,
+    @TableName NVARCHAR(128)
+AS
+BEGIN
+    SET NOCOUNT ON;
+	DECLARE @SQL NVARCHAR(MAX);
+	SET @SQL = N'
+	SELECT 
+		rp.RPPlanId,
+		rp.GroupName,
+		psv.[Name] AS SheetName,
+		psv.JsonData AS SheetData
+	FROM dbo.RP_CustomReportSource crs
+	INNER JOIN dbo.RP_Plans rp 
+		ON crs.RPPlanId = rp.RPPlanId
+	INNER JOIN ' + QUOTENAME(@TableName) + N' psv
+		ON psv.RPPlanId = rp.RPPlanId
+		AND psv.[Name] = crs.SheetName
+	WHERE crs.ReportId = @ReportId;';
+
+	EXEC sp_executesql
+		@SQL,
+		N'@ReportId INT',
+		@ReportId = @ReportId;
+END
+GO
+/****** Object:  StoredProcedure [dbo].[RP_GetLockedPlans]    Script Date: 11/30/2026 9:20:11 PM ******/
+SET ANSI_NULLS ON
+GO
+SET QUOTED_IDENTIFIER ON
+GO
+
+
+CREATE  PROCEDURE [dbo].[RP_GetLockedPlans]
+@Locks AS dbo.LockPlans READONLY
+AS
+BEGIN
+
+SELECT rp.RPPlanId,  rp.[Name] AS PlanName,u.NTId AS UserId, u.[Name] AS UserName, rp.Vertical, rp.Account, lp.LockTime, lp.CanWrite FROM [dbo].[RP_Plans] rp 
+INNER JOIN  @Locks lp ON rp.RPPlanId = lp.RPPlanId
+INNER JOIN  [dbo].MastEmployee u on lp.UserId = u.NTId
+ORDER BY rp.Vertical, rp.Account,rp.[Name],u.[Name], lp.LockTime
+
+
+END
+GO
+/****** Object:  StoredProcedure [dbo].[RP_SaveCustomReportSheets]    Script Date: 11/30/2026 9:20:11 PM ******/
+SET ANSI_NULLS ON
+GO
+SET QUOTED_IDENTIFIER ON
+GO
+CREATE PROCEDURE [dbo].[RP_SaveCustomReportSheets]
+    @ReportId INT,
+    @CustomSheets [dbo].[udt_ReportSheet] READONLY
+AS
+BEGIN
+    SET NOCOUNT ON;
+
+    BEGIN TRY
+        BEGIN TRANSACTION;
+
+        -- Step 1: Delete existing custom sheets for this report (RPPlanId = 0 indicates Custom)
+        DELETE FROM RP_CustomReportSheet 
+        WHERE ReportId = @ReportId
+
+        -- Step 2: Insert the new custom sheets from the TVP
+        INSERT INTO RP_CustomReportSheet (ReportId, SheetName, SheetData, CreatedDate)
+        SELECT 
+            @ReportId,
+            SheetName,
+            SheetData,
+            GETUTCDATE()
+        FROM @CustomSheets;
+
+        COMMIT TRANSACTION;
+    END TRY
+    BEGIN CATCH
+        IF @@TRANCOUNT > 0
+            ROLLBACK TRANSACTION;
+        THROW;
+    END CATCH
+END
+GO
+/****** Object:  StoredProcedure [dbo].[RP_Trend_Analysis]    Script Date: 11/30/2026 9:20:11 PM ******/
+SET ANSI_NULLS ON
+GO
+SET QUOTED_IDENTIFIER ON
+GO
+CREATE PROCEDURE [dbo].[RP_Trend_Analysis]
+	@Vertical NVARCHAR(200),
+	@WeekStart DATETIME = '2026-08-09'
+AS
+BEGIN
+	--Declare	@Vertical NVARCHAR(200)='Travel',
+	--@WeekStart DATETIME = '2026-08-09'
+	
+	SET NOCOUNT ON;
+
+	DECLARE @Sunday DATE = @WeekStart;
+
+	/* ===================================================
+	   EXACT DATE BOUNDARIES (Relative to @WeekStart)
+	   For @WeekStart = '2026-08-09':
+	   - Past 4 Weeks: July 05, July 12, July 19, July 26
+	   - Next 5 Weeks: Aug 02, Aug 09, Aug 16, Aug 23, Aug 30
+	   =================================================== */
+	DECLARE @Past4Start DATE = DATEADD(WEEK, -5, @Sunday); -- 2026-07-05
+	DECLARE @Past4End   DATE = DATEADD(WEEK, -2, @Sunday); -- 2026-07-26
+	
+	DECLARE @NextWeeksStart DATE = DATEADD(WEEK, -1, @Sunday); -- 2026-08-02
+	DECLARE @NextWeeksEnd   DATE = DATEADD(WEEK, 3, @Sunday);  -- 2026-08-30
+
+
+
+	-- 1. Base Filtered Records
+	IF OBJECT_ID('tempdb..#BaseData') IS NOT NULL DROP TABLE #BaseData;
+
+	SELECT
+		a.Vertical,
+		a.Account,
+		a.GroupName,
+		sc.BillingModel AS BillingType,
+		b.LOB,
+		b.Header,			
+		CASE WHEN b.Header IN (
+			'Planned Shrinkage', 'Actual Shrinkage',
+			'Planned Attrition', 'Actual Attrition'
+		) THEN TRY_CAST(b.Value AS DECIMAL(18,4)) * 100
+		ELSE TRY_CAST(b.Value AS DECIMAL(18,4)) END AS Value,
+		DATEADD(day, -(DATEPART(weekday, b.[Week]) - 1), b.[Week]) AS WeekStart
+	INTO #BaseData
+	FROM RP_Plans a
+	INNER JOIN RP_ReportData b
+		ON a.RPPlanId = b.RPPlanId
+	INNER JOIN (
+		SELECT DISTINCT RPPlanId, SheetName, DeactivationDate, BillingModel 
+		FROM RP_SheetConfigs
+	) sc ON sc.RPPlanId = a.RPPlanId AND sc.SheetName = b.LOB
+	WHERE a.Vertical = @Vertical AND
+		(sc.DeactivationDate IS NULL OR sc.DeactivationDate > @Sunday) AND
+		b.Header IN (
+			'Planned Shrinkage', 'Actual Shrinkage',
+			'Planned Attrition', 'Actual Attrition',
+			'Planned AHT', 'Actual AHT',
+			'Available HC'
+		);
+
+	-- 2. Pivoted Data for Granular & Weighted Calculations
+	IF OBJECT_ID('tempdb..#PivotedWeekly') IS NOT NULL DROP TABLE #PivotedWeekly;
+
+	SELECT
+		Vertical, Account, GroupName, LOB, BillingType, WeekStart,
+		MAX(CASE WHEN Header = 'Planned Shrinkage' THEN Value END) AS Planned_Shrinkage,
+		MAX(CASE WHEN Header = 'Actual Shrinkage' THEN Value END) AS Actual_Shrinkage,
+		MAX(CASE WHEN Header = 'Planned Attrition' THEN Value END) AS Planned_Attrition,
+		MAX(CASE WHEN Header = 'Actual Attrition' THEN Value END) AS Actual_Attrition,
+		MAX(CASE WHEN Header = 'Planned AHT' THEN Value END) AS Planned_AHT,
+		MAX(CASE WHEN Header = 'Actual AHT' THEN Value END) AS Actual_AHT,
+		NULLIF(MAX(CASE WHEN Header = 'Available HC' THEN Value END), 0) AS Available_HC
+	INTO #PivotedWeekly
+	FROM #BaseData
+	GROUP BY Vertical, Account, GroupName, LOB, BillingType, WeekStart;
+
+
+	/* ===================================================
+	   RESULT SET 1: AGGREGATED ACCOUNT / LOB WEIGHTED SUMMARY
+	   =================================================== */
+	SELECT
+		Vertical,
+		Account,
+		GroupName,
+		LOB,
+		BillingType,
+
+		/* ---------------- Shrinkage ---------------- */
+		ISNULL(SUM(CASE WHEN WeekStart BETWEEN @Past4Start AND @Past4End THEN Planned_Shrinkage * Available_HC END) / 
+			NULLIF(SUM(CASE WHEN WeekStart BETWEEN @Past4Start AND @Past4End AND Planned_Shrinkage IS NOT NULL THEN Available_HC END), 0), 0) AS Shrinkage_Plan_Last4Weeks,
+		
+		ISNULL(SUM(CASE WHEN WeekStart BETWEEN @Past4Start AND @Past4End THEN Actual_Shrinkage * Available_HC END) / 
+			NULLIF(SUM(CASE WHEN WeekStart BETWEEN @Past4Start AND @Past4End AND Actual_Shrinkage IS NOT NULL THEN Available_HC END), 0), 0) AS Shrinkage_Actual_Last4Weeks,
+
+		(ISNULL(SUM(CASE WHEN WeekStart BETWEEN @Past4Start AND @Past4End THEN Actual_Shrinkage * Available_HC END) / 
+			NULLIF(SUM(CASE WHEN WeekStart BETWEEN @Past4Start AND @Past4End AND Actual_Shrinkage IS NOT NULL THEN Available_HC END), 0), 0) -
+		 ISNULL(SUM(CASE WHEN WeekStart BETWEEN @Past4Start AND @Past4End THEN Planned_Shrinkage * Available_HC END) / 
+			NULLIF(SUM(CASE WHEN WeekStart BETWEEN @Past4Start AND @Past4End AND Planned_Shrinkage IS NOT NULL THEN Available_HC END), 0), 0)) AS Shrinkage_Variance,
+
+		ISNULL(SUM(CASE WHEN WeekStart BETWEEN @NextWeeksStart AND @NextWeeksEnd THEN Planned_Shrinkage * Available_HC END) / 
+			NULLIF(SUM(CASE WHEN WeekStart BETWEEN @NextWeeksStart AND @NextWeeksEnd AND Planned_Shrinkage IS NOT NULL THEN Available_HC END), 0), 0) AS Shrinkage_Plan_Next4Weeks,
+
+
+		/* ---------------- Attrition ---------------- */
+		ISNULL(SUM(CASE WHEN WeekStart BETWEEN @Past4Start AND @Past4End THEN Planned_Attrition * Available_HC END) / 
+			NULLIF(SUM(CASE WHEN WeekStart BETWEEN @Past4Start AND @Past4End AND Planned_Attrition IS NOT NULL THEN Available_HC END), 0), 0) AS Attrition_Plan_Last4Weeks,
+		
+		ISNULL(SUM(CASE WHEN WeekStart BETWEEN @Past4Start AND @Past4End THEN Actual_Attrition * Available_HC END) / 
+			NULLIF(SUM(CASE WHEN WeekStart BETWEEN @Past4Start AND @Past4End AND Actual_Attrition IS NOT NULL THEN Available_HC END), 0), 0) AS Attrition_Actual_Last4Weeks,
+
+		(ISNULL(SUM(CASE WHEN WeekStart BETWEEN @Past4Start AND @Past4End THEN Actual_Attrition * Available_HC END) / 
+			NULLIF(SUM(CASE WHEN WeekStart BETWEEN @Past4Start AND @Past4End AND Actual_Attrition IS NOT NULL THEN Available_HC END), 0), 0) -
+		 ISNULL(SUM(CASE WHEN WeekStart BETWEEN @Past4Start AND @Past4End THEN Planned_Attrition * Available_HC END) / 
+			NULLIF(SUM(CASE WHEN WeekStart BETWEEN @Past4Start AND @Past4End AND Planned_Attrition IS NOT NULL THEN Available_HC END), 0), 0)) AS Attrition_Variance,
+
+		ISNULL(SUM(CASE WHEN WeekStart BETWEEN @NextWeeksStart AND @NextWeeksEnd THEN Planned_Attrition * Available_HC END) / 
+			NULLIF(SUM(CASE WHEN WeekStart BETWEEN @NextWeeksStart AND @NextWeeksEnd AND Planned_Attrition IS NOT NULL THEN Available_HC END), 0), 0) AS Attrition_Plan_Next4Weeks,
+
+
+		/* ---------------- AHT ---------------- */
+		ISNULL(SUM(CASE WHEN WeekStart BETWEEN @Past4Start AND @Past4End THEN Planned_AHT * Available_HC END) / 
+			NULLIF(SUM(CASE WHEN WeekStart BETWEEN @Past4Start AND @Past4End AND Planned_AHT IS NOT NULL THEN Available_HC END), 0), 0) AS AHT_Plan_Last4Weeks,
+		
+		ISNULL(SUM(CASE WHEN WeekStart BETWEEN @Past4Start AND @Past4End THEN Actual_AHT * Available_HC END) / 
+			NULLIF(SUM(CASE WHEN WeekStart BETWEEN @Past4Start AND @Past4End AND Actual_AHT IS NOT NULL THEN Available_HC END), 0), 0) AS AHT_Actual_Last4Weeks,
+
+		(ISNULL(SUM(CASE WHEN WeekStart BETWEEN @Past4Start AND @Past4End THEN Actual_AHT * Available_HC END) / 
+			NULLIF(SUM(CASE WHEN WeekStart BETWEEN @Past4Start AND @Past4End AND Actual_AHT IS NOT NULL THEN Available_HC END), 0), 0) -
+		 ISNULL(SUM(CASE WHEN WeekStart BETWEEN @Past4Start AND @Past4End THEN Planned_AHT * Available_HC END) / 
+			NULLIF(SUM(CASE WHEN WeekStart BETWEEN @Past4Start AND @Past4End AND Planned_AHT IS NOT NULL THEN Available_HC END), 0), 0)) AS AHT_Variance,
+
+		ISNULL(SUM(CASE WHEN WeekStart BETWEEN @NextWeeksStart AND @NextWeeksEnd THEN Planned_AHT * Available_HC END) / 
+			NULLIF(SUM(CASE WHEN WeekStart BETWEEN @NextWeeksStart AND @NextWeeksEnd AND Planned_AHT IS NOT NULL THEN Available_HC END), 0), 0) AS AHT_Plan_Next4Weeks
+
+	FROM #PivotedWeekly
+	GROUP BY Vertical, Account, GroupName, LOB, BillingType;
+
+
+	/* ===================================================
+	   RESULT SET 2: WEEK-BY-WEEK BREAKDOWN (ALL 9 WEEKS)
+	   =================================================== */
+	SELECT
+		Account,
+		GroupName,
+		LOB,
+		BillingType,
+		WeekStart,
+		Planned_Shrinkage AS Shrinkage_Plan,
+		Actual_Shrinkage AS Shrinkage_Actual,
+		Planned_Attrition AS Attrition_Plan,
+		Actual_Attrition AS Attrition_Actual,
+		Planned_AHT AS AHT_Plan,
+		Actual_AHT AS AHT_Actual,
+		ISNULL(Available_HC, 0) AS Available_HC
+	FROM #PivotedWeekly
+	WHERE WeekStart BETWEEN @Past4Start AND @NextWeeksEnd
+	ORDER BY Account, GroupName, LOB, BillingType, WeekStart ASC;
+
+
+	/* ===================================================
+	   RESULT SET 3: TRUE WEIGHTED OVERALL METRICS (PAST 4 WEEKS ONLY)
+	   =================================================== */
+	SELECT
+		/* Weighted Shrinkage */
+		ISNULL(SUM(Planned_Shrinkage * Available_HC) / NULLIF(SUM(CASE WHEN Planned_Shrinkage IS NOT NULL THEN Available_HC END), 0), 0) AS Overall_Shrinkage_Plan,
+		ISNULL(SUM(Actual_Shrinkage * Available_HC) / NULLIF(SUM(CASE WHEN Actual_Shrinkage IS NOT NULL THEN Available_HC END), 0), 0) AS Overall_Shrinkage_Actual,
+		(ISNULL(SUM(Actual_Shrinkage * Available_HC) / NULLIF(SUM(CASE WHEN Actual_Shrinkage IS NOT NULL THEN Available_HC END), 0), 0) - 
+		 ISNULL(SUM(Planned_Shrinkage * Available_HC) / NULLIF(SUM(CASE WHEN Planned_Shrinkage IS NOT NULL THEN Available_HC END), 0), 0)) AS Overall_Shrinkage_Variance,
+
+		/* Weighted Attrition */
+		ISNULL(SUM(Planned_Attrition * Available_HC) / NULLIF(SUM(CASE WHEN Planned_Attrition IS NOT NULL THEN Available_HC END), 0), 0) AS Overall_Attrition_Plan,
+		ISNULL(SUM(Actual_Attrition * Available_HC) / NULLIF(SUM(CASE WHEN Actual_Attrition IS NOT NULL THEN Available_HC END), 0), 0) AS Overall_Attrition_Actual,
+		(ISNULL(SUM(Actual_Attrition * Available_HC) / NULLIF(SUM(CASE WHEN Actual_Attrition IS NOT NULL THEN Available_HC END), 0), 0) - 
+		 ISNULL(SUM(Planned_Attrition * Available_HC) / NULLIF(SUM(CASE WHEN Planned_Attrition IS NOT NULL THEN Available_HC END), 0), 0)) AS Overall_Attrition_Variance,
+
+		/* Weighted AHT */
+		ISNULL(SUM(Planned_AHT * Available_HC) / NULLIF(SUM(CASE WHEN Planned_AHT IS NOT NULL THEN Available_HC END), 0), 0) AS Overall_AHT_Plan,
+		ISNULL(SUM(Actual_AHT * Available_HC) / NULLIF(SUM(CASE WHEN Actual_AHT IS NOT NULL THEN Available_HC END), 0), 0) AS Overall_AHT_Actual,
+		(ISNULL(SUM(Actual_AHT * Available_HC) / NULLIF(SUM(CASE WHEN Actual_AHT IS NOT NULL THEN Available_HC END), 0), 0) - 
+		 ISNULL(SUM(Planned_AHT * Available_HC) / NULLIF(SUM(CASE WHEN Planned_AHT IS NOT NULL THEN Available_HC END), 0), 0)) AS Overall_AHT_Variance
+
+	FROM #PivotedWeekly
+	WHERE WeekStart BETWEEN @Past4Start AND @Past4End;
+
+	/* ===================================================
+	   RESULT SET 4: Budgeted Assumption
+	   =================================================== */
+	SELECT Account,LOB,
+	Shrinkage_OutOfOffice*100 AS Shrinkage_OutOfOffice,
+	Shrinkage_InOffice*100 AS Shrinkage_InOffice,
+	Attrition_Monthly*100 AS Attrition_Monthly,
+	Attrition_Weekly*100 AS Attrition_Weekly
+	
+	FROM [dbo].RP_BudgetedAssumption a WHERE 
+	a.Vertical = @Vertical AND
+	CAST(@WeekStart AS DATE)>=a.StartMonth AND CAST(@WeekStart AS DATE)<=a.EndMonth
+
+
+
+	-- Cleanup
+	IF OBJECT_ID('tempdb..#BaseData') IS NOT NULL DROP TABLE #BaseData;
+	IF OBJECT_ID('tempdb..#PivotedWeekly') IS NOT NULL DROP TABLE #PivotedWeekly;
+END
+GO
+/****** Object:  StoredProcedure [dbo].[RP_UpdateCustomReport]    Script Date: 11/30/2026 9:20:11 PM ******/
+SET ANSI_NULLS ON
+GO
+SET QUOTED_IDENTIFIER ON
+GO
+
+CREATE PROCEDURE [dbo].[RP_UpdateCustomReport]
+    @ReportId INT,
+    @ReportName NVARCHAR(255),
+    @ModifiedBy NVARCHAR(100),
+    @Sources dbo.udt_CustomReportSource READONLY,
+    @CustomSheets dbo.udt_CustomReportSheet READONLY
+AS
+BEGIN
+    SET NOCOUNT ON;
+
+    BEGIN TRY
+        BEGIN TRANSACTION;
+
+        -- 1. Update Master Record
+        UPDATE dbo.RP_CustomReport
+        SET ReportName = @ReportName,
+            ModifiedBy = @ModifiedBy,
+            ModifiedDate = GETDATE()
+        WHERE ReportId = @ReportId;
+
+        -- 2. Wipe existing Linked Sources & Custom Sheets
+        DELETE FROM dbo.RP_CustomReportSource WHERE ReportId = @ReportId;
+        --DELETE FROM dbo.RP_CustomReportSheet WHERE ReportId = @ReportId;
+
+        -- 3. Insert fresh Linked Sources
+        IF EXISTS (SELECT 1 FROM @Sources)
+        BEGIN
+            INSERT INTO dbo.RP_CustomReportSource (ReportId, RPPlanId, SheetName)
+            SELECT @ReportId, RPPlanId, SheetName
+            FROM @Sources;
+        END
+
+        -- 4. Insert fresh Custom User Sheets
+        IF EXISTS (SELECT 1 FROM @CustomSheets)
+        BEGIN
+            INSERT INTO dbo.RP_CustomReportSheet (ReportId, SheetName, SheetData, SheetOrder)
+            SELECT @ReportId, SheetName, SheetData, SheetOrder
+            FROM @CustomSheets;
+        END
+
+        COMMIT TRANSACTION;
+    END TRY
+    BEGIN CATCH
+        IF @@TRANCOUNT > 0
+            ROLLBACK TRANSACTION;
+            
+        DECLARE @ErrorMessage NVARCHAR(4000) = ERROR_MESSAGE();
+        DECLARE @ErrorSeverity INT = ERROR_SEVERITY();
+        DECLARE @ErrorState INT = ERROR_STATE();
+        RAISERROR(@ErrorMessage, @ErrorSeverity, @ErrorState);
+    END CATCH
+END
+GO
+/****** Object:  StoredProcedure [dbo].[RPActiveprojects]    Script Date: 11/30/2026 9:20:11 PM ******/
+SET ANSI_NULLS ON
+GO
+SET QUOTED_IDENTIFIER ON
+GO
+-- =============================================
+CREATE PROCEDURE [dbo].[RPActiveprojects]
+AS
+with cts as
+(select *, ROW_NUMBER() OVER(partition by Jobcode order by Jobcode ) as rp from MastRPJobcodeLOB where IsActive='1' and Account<>'test')
+select * from cts where rp=1
+
+GO
+/****** Object:  StoredProcedure [dbo].[RPAssumptionSimulator]    Script Date: 11/30/2026 9:20:11 PM ******/
+SET ANSI_NULLS ON
+GO
+SET QUOTED_IDENTIFIER ON
+GO
+CREATE PROCEDURE [dbo].[RPAssumptionSimulator]
+		@Vertical VARCHAR(25),
+		@Geo VARCHAR(MAX) = NULL, 
+		@Account VARCHAR(MAX) = NULL,
+		@LOB VARCHAR(MAX) = NULL,
+		@Site VARCHAR(MAX) = NULL,
+		@ProjectId VARCHAR(MAX) = NULL,
+        @WeekFrom DATETIME,
+        @WeekTo DATETIME
+AS
+BEGIN 
+	SELECT 
+	[Week] AS WeekDate,
+	[LOB],
+	SUM([Required HC]) AS FTERequired,
+	SUM([Available HC]) AS FTEAvailable, 
+	CASE 
+			WHEN SUM([Available HC]) > 0 
+			THEN SUM([Available HC] * [Planned Shrinkage]) /  SUM([Available HC]) * 100
+			ELSE NULL 
+		END AS PlannedShrinkage,
+	CASE 
+			WHEN SUM([Available HC]) > 0 
+			THEN SUM([Available HC] * [Planned Attrition]) /  SUM([Available HC])  * 100
+			ELSE NULL 
+		END AS PlannedAttrition
+	FROM (
+	 -- Pivoting Available HC and Actual Shrinkage
+		SELECT 
+			rp.Account,
+			rpt.Geo,
+			rpt.Site,
+			rpt.ProjectId,
+			rpt.LOB,
+			rpt.[Week],
+			rpt.[Month],
+			rpt.Header,
+			rpt.[Value]
+		FROM [dbo].RP_ReportData rpt
+		INNER JOIN [dbo].RP_Plans rp 
+			ON rpt.RPPlanId = rp.RPPlanId
+			WHERE rp.Vertical=@Vertical
+			AND [Week] >=@WeekFrom  AND  [Week] <= @WeekTo
+			AND (@Geo IS NULL OR rpt.Geo IN(SELECT CAST(Item AS NVARCHAR(MAX)) FROM dbo.SplitString(@Geo, ',')))
+			AND (@Account IS NULL OR Account IN(SELECT CAST(Item AS NVARCHAR(MAX)) FROM dbo.SplitString(@Account, ',')))
+			AND (@ProjectId IS NULL OR ProjectId IN(SELECT CAST(Item AS NVARCHAR(MAX)) FROM dbo.SplitString(@ProjectId, ',')))
+			AND (@Site IS NULL OR [Site] IN(SELECT CAST(Item AS NVARCHAR(MAX)) FROM dbo.SplitString(@Site, ',')))
+			AND (@LOB IS NULL OR LOB IN(SELECT CAST(Item AS NVARCHAR(MAX)) FROM dbo.SplitString(@LOB, ',')))
+	) AS Source
+	PIVOT (
+		MAX([Value])
+		FOR Header IN ([Required HC],[Available HC], [Planned Shrinkage],[Planned Attrition])
+	) AS Pivoted
+	GROUP BY 
+	[Week],
+	[LOB]
+END
+GO
+/****** Object:  StoredProcedure [dbo].[RPAssumptionSimulatorActual]    Script Date: 11/30/2026 9:20:11 PM ******/
+SET ANSI_NULLS ON
+GO
+SET QUOTED_IDENTIFIER ON
+GO
+CREATE PROCEDURE [dbo].[RPAssumptionSimulatorActual]
+		@Vertical VARCHAR(25),
+		@Geo VARCHAR(MAX) = NULL, 
+		@Account VARCHAR(MAX) = NULL,
+		@LOB VARCHAR(MAX) = NULL,
+		@Site VARCHAR(MAX) = NULL,
+		@ProjectId VARCHAR(MAX) = NULL,
+        @WeekFrom DATETIME,
+        @WeekTo DATETIME
+AS
+BEGIN 
+
+	--DECLARE @Vertical VARCHAR(25)='CME',
+	--	@Geo VARCHAR(MAX) = NULL, 
+	--	@Account VARCHAR(MAX) = NULL,
+	--	@LOB VARCHAR(MAX) = 'India DTV Sales Chat',
+	--	@Site VARCHAR(MAX) = NULL,
+	--	@ProjectId VARCHAR(MAX) = NULL,
+ --     @WeekFrom DATETIME= '2026-02-15',
+	--  @WeekTo DATETIME = '2026-05-03'
+
+	SELECT 
+	[Week] AS WeekDate,
+	[LOB],
+	SUM([Required HC]) AS FTERequired,
+	SUM([Available HC]) AS FTEAvailable, 
+	CASE 
+			WHEN SUM([Available HC]) > 0 
+			THEN SUM([Available HC] * [Actual Shrinkage]) /  SUM([Available HC]) * 100
+			ELSE NULL 
+		END AS ActualShrinkage,
+	CASE 
+			WHEN SUM([Available HC]) > 0 
+			THEN SUM([Available HC] * [Actual Attrition]) /  SUM([Available HC])  * 100
+			ELSE NULL 
+		END AS ActualAttrition,
+	CASE 
+			WHEN SUM([Available HC]) > 0 
+			THEN SUM([Available HC] * [Actual AHT]) /  SUM([Available HC]) 
+			ELSE NULL 
+		END AS ActualAHT
+	FROM (
+	 -- Pivoting Available HC and Actual Shrinkage
+		SELECT 
+			rp.Account,
+			rpt.Geo,
+			rpt.Site,
+			rpt.ProjectId,
+			rpt.LOB,
+			rpt.[Week],
+			rpt.[Month],
+			rpt.Header,
+			rpt.[Value]
+		FROM [dbo].RP_ReportData rpt
+		INNER JOIN [dbo].RP_Plans rp 
+			ON rpt.RPPlanId = rp.RPPlanId
+			WHERE rp.Vertical=@Vertical
+			AND [Week] >=@WeekFrom  AND  [Week] <= @WeekTo
+			AND (@Geo IS NULL OR rpt.Geo IN(SELECT CAST(Item AS NVARCHAR(MAX)) FROM dbo.SplitString(@Geo, ',')))
+			AND (@Account IS NULL OR Account IN(SELECT CAST(Item AS NVARCHAR(MAX)) FROM dbo.SplitString(@Account, ',')))
+			AND (@ProjectId IS NULL OR ProjectId IN(SELECT CAST(Item AS NVARCHAR(MAX)) FROM dbo.SplitString(@ProjectId, ',')))
+			AND (@Site IS NULL OR [Site] IN(SELECT CAST(Item AS NVARCHAR(MAX)) FROM dbo.SplitString(@Site, ',')))
+			AND (@LOB IS NULL OR LOB IN(SELECT CAST(Item AS NVARCHAR(MAX)) FROM dbo.SplitString(@LOB, ',')))
+	) AS Source
+	PIVOT (
+		MIN([Value])
+		FOR Header IN ([Required HC],[Available HC], [Actual Shrinkage],[Actual Attrition],[Actual AHT])
+	) AS Pivoted
+	GROUP BY 
+	[Week],
+	[LOB]
+END
+GO
+/****** Object:  StoredProcedure [dbo].[RPDashboardByWeek]    Script Date: 11/30/2026 9:20:11 PM ******/
+SET ANSI_NULLS ON
+GO
+SET QUOTED_IDENTIFIER ON
+GO
+CREATE PROCEDURE [dbo].[RPDashboardByWeek]
+		@Vertical VARCHAR(25),
+        @Account VARCHAR(35) = NULL,
+        @WeekFrom DATETIME,
+        @WeekTo DATETIME
+AS
+BEGIN
+    SET NOCOUNT ON;
+ 
+	SELECT Geo,[Site], ProjectId, LOB,
+	CASE WHEN Header='Required HC' THEN [Value] ELSE NULL END AS RequiredHC,
+	CASE WHEN Header='Available HC' THEN [Value] ELSE NULL END AS AvailableHC
+	FROM [dbo].RP_ReportData rpt
+	INNER JOIN [dbo].RP_Plans rp ON rpt.RPPlanId = rp.RPPlanId
+		WHERE rp.Vertical=@Vertical AND  (@Account IS NULL OR rp.Account=@Account)
+	AND [Week] >=@WeekFrom  AND  [Week] <= @WeekTo AND Header IN('Required HC','Available HC')
+
+
+END
+
+
+
+
+GO
+/****** Object:  StoredProcedure [dbo].[RPDashboardFutureByMonth]    Script Date: 11/30/2026 9:20:11 PM ******/
+SET ANSI_NULLS ON
+GO
+SET QUOTED_IDENTIFIER ON
+GO
+CREATE PROCEDURE [dbo].[RPDashboardFutureByMonth]
+		@Vertical VARCHAR(25),
+        @Account VARCHAR(35) = NULL,
+        @WeekFrom DATETIME,
+        @WeekTo DATETIME,
+		@IsSTF BIT = 0,
+		@BillingType varchar(15) = NULL
+AS
+BEGIN
+    SET NOCOUNT ON;
+
+    DECLARE 
+        @MonthFrom DATETIME,
+        @MonthTo DATETIME,
+		@RequiredHCHeader VARCHAR(20)= 'Required HC'
+
+		IF(@IsSTF = 1)
+		SET @RequiredHCHeader = 'STF Required HC'
+
+    -- Get MonthFrom based on WeekFrom
+    SELECT TOP 1 @MonthFrom = rpt.[Month]
+    FROM [dbo].RP_ReportData rpt
+    INNER JOIN [dbo].RP_Plans rp ON rpt.RPPlanId = rp.RPPlanId 
+    WHERE rpt.[Week] = @WeekFrom 
+      AND rp.Vertical = @Vertical 
+      AND (@Account IS NULL OR rp.Account = @Account);
+
+    -- Get MonthTo based on WeekTo
+    SELECT TOP 1 @MonthTo = rpt.[Month]
+    FROM [dbo].RP_ReportData rpt
+    INNER JOIN [dbo].RP_Plans rp ON rpt.RPPlanId = rp.RPPlanId 
+    WHERE rpt.[Week] = @WeekTo 
+      AND rp.Vertical = @Vertical 
+      AND (@Account IS NULL OR rp.Account = @Account);
+
+    -- Final aggregated result
+    SELECT 
+		rp.Account,
+        rpt.Geo,
+        rpt.Site,
+        rpt.ProjectId,
+        rpt.LOB,
+        rpt.[Month],
+
+        AVG(CASE WHEN rpt.Header = @RequiredHCHeader THEN rpt.[Value] ELSE NULL END) AS RequiredHC,
+        AVG(CASE WHEN rpt.Header = 'Available HC' THEN rpt.[Value] ELSE NULL END) AS AvailableHC,
+		AVG(CASE WHEN rpt.Header = 'Client Lock' THEN rpt.[Value] ELSE NULL END) AS ClientLock
+    FROM [dbo].RP_ReportData rpt
+    INNER JOIN [dbo].RP_Plans rp ON rpt.RPPlanId = rp.RPPlanId
+    WHERE rp.Vertical = @Vertical 
+      AND (@Account IS NULL OR rp.Account = @Account)
+	  AND Header IN(@RequiredHCHeader,'Available HC','Client Lock')
+      AND rpt.[Month] >= @MonthFrom  
+      AND rpt.[Month] <= @MonthTo
+	  
+
+
+    GROUP BY 
+		rp.Account,
+        rpt.Geo,
+        rpt.Site,
+        rpt.ProjectId,
+        rpt.LOB,
+        rpt.[Month];
+END
+
+
+
+
+GO
+/****** Object:  StoredProcedure [dbo].[RPDashboardFutureByMonth_V1]    Script Date: 11/30/2026 9:20:11 PM ******/
+SET ANSI_NULLS ON
+GO
+SET QUOTED_IDENTIFIER ON
+GO
+CREATE PROCEDURE [dbo].[RPDashboardFutureByMonth_V1]
+		@Vertical VARCHAR(25),
+        @Account VARCHAR(35) = NULL,
+        @WeekFrom DATETIME,
+        @WeekTo DATETIME,
+		@IsSTF BIT = 0,
+		@BillingType varchar(15) = NULL,
+		@Accounts VARCHAR(max) = NULL
+AS
+BEGIN
+    SET NOCOUNT ON;
+
+    DECLARE 
+        @MonthFrom DATETIME,
+        @MonthTo DATETIME,
+		@RequiredHCHeader VARCHAR(20)= 'Required HC'
+
+		IF(@IsSTF = 1)
+		SET @RequiredHCHeader = 'STF Required HC'
+
+    -- Get MonthFrom based on WeekFrom
+    SELECT TOP 1 @MonthFrom = rpt.[Month]
+    FROM [dbo].RP_ReportData rpt
+    INNER JOIN [dbo].RP_Plans rp ON rpt.RPPlanId = rp.RPPlanId 
+    WHERE rpt.[Week] = @WeekFrom 
+      AND rp.Vertical = @Vertical 
+      AND (@Account IS NULL OR rp.Account = @Account);
+
+    -- Get MonthTo based on WeekTo
+    SELECT TOP 1 @MonthTo = rpt.[Month]
+    FROM [dbo].RP_ReportData rpt
+    INNER JOIN [dbo].RP_Plans rp ON rpt.RPPlanId = rp.RPPlanId 
+    WHERE rpt.[Week] = @WeekTo 
+      AND rp.Vertical = @Vertical 
+       AND (@Account IS NULL OR rp.Account = @Account);
+
+    -- Final aggregated result
+    SELECT 
+		rp.Account,
+        rpt.Geo,
+        rpt.Site,
+        rpt.ProjectId,
+        rpt.LOB,
+        rpt.[Month],
+
+        AVG(CASE WHEN rpt.Header = @RequiredHCHeader THEN rpt.[Value] ELSE NULL END) AS RequiredHC,
+        AVG(CASE WHEN rpt.Header = 'Available HC' THEN rpt.[Value] ELSE NULL END) AS AvailableHC,
+		AVG(CASE WHEN rpt.Header = 'Client Lock' THEN rpt.[Value] ELSE NULL END) AS ClientLock
+    FROM [dbo].RP_ReportData rpt
+    INNER JOIN [dbo].RP_Plans rp ON rpt.RPPlanId = rp.RPPlanId
+    WHERE rp.Vertical = @Vertical 
+      AND (@Account IS NULL OR rp.Account = @Account)
+	  AND Header IN(@RequiredHCHeader,'Available HC','Client Lock')
+      AND rpt.[Month] >= @MonthFrom  
+      AND rpt.[Month] <= @MonthTo
+	  
+	  AND (@BillingType IS NULL OR LOB IN(
+	  SELECT SheetName FROM RP_SheetConfigs a   
+	  INNER JOIN RP_Plans b ON a.RPPlanId = b.RPPlanId
+	  WHERE (@Accounts IS NULL OR b.Account IN(SELECT Item FROM dbo.SplitString(@Accounts, ','))) AND b.Vertical=@Vertical AND b.ReportingMode = 1 AND a.BillingModel=@BillingType
+	  ))
+	  
+    GROUP BY 
+		rp.Account,
+        rpt.Geo,
+        rpt.Site,
+        rpt.ProjectId,
+        rpt.LOB,
+        rpt.[Month]
+	Order By rpt.[Month]
+END
+
+
+
+
+GO
+/****** Object:  StoredProcedure [dbo].[RPDashboardFutureByWeek]    Script Date: 11/30/2026 9:20:11 PM ******/
+SET ANSI_NULLS ON
+GO
+SET QUOTED_IDENTIFIER ON
+GO
+CREATE PROCEDURE [dbo].[RPDashboardFutureByWeek]
+		@Vertical VARCHAR(25),
+        @Account VARCHAR(35) = NULL,
+        @WeekFrom DATETIME,
+        @WeekTo DATETIME,
+		@IsSTF BIT = 0,
+		@BillingType varchar(15) = NULL
+AS
+BEGIN
+    SET NOCOUNT ON;
+	DECLARE @RequiredHCHeader VARCHAR(20)= 'Required HC'
+	IF(@IsSTF = 1)
+		SET @RequiredHCHeader = 'STF Required HC'
+	SELECT rp.Account,Geo,[Site], ProjectId, LOB,
+	DATEADD(DAY, - (DATEPART(WEEKDAY, [Week]) - 1), [Week]) AS [Week],
+	CASE WHEN Header=@RequiredHCHeader THEN [Value] ELSE NULL END AS RequiredHC,
+	CASE WHEN Header='Available HC' THEN [Value] ELSE NULL END AS AvailableHC,
+	CASE WHEN Header='Client Lock' THEN [Value] ELSE NULL END AS ClientLock
+	FROM [dbo].RP_ReportData rpt
+	INNER JOIN [dbo].RP_Plans rp ON rpt.RPPlanId = rp.RPPlanId
+		WHERE rp.Vertical=@Vertical AND  (@Account IS NULL OR rp.Account=@Account)
+	AND [Week] >=@WeekFrom  AND  [Week] <= @WeekTo
+	
+
+
+END
+
+
+
+
+GO
+/****** Object:  StoredProcedure [dbo].[RPDashboardFutureByWeek_V1]    Script Date: 11/30/2026 9:20:11 PM ******/
+SET ANSI_NULLS ON
+GO
+SET QUOTED_IDENTIFIER ON
+GO
+CREATE PROCEDURE [dbo].[RPDashboardFutureByWeek_V1]
+		@Vertical VARCHAR(25),
+        @Account VARCHAR(35) = NULL,
+        @WeekFrom DATETIME,
+        @WeekTo DATETIME,
+		@IsSTF BIT = 0,
+		@BillingType varchar(15) = NULL,
+		@Accounts VARCHAR(max) = NULL
+AS
+BEGIN
+    SET NOCOUNT ON;
+	DECLARE @RequiredHCHeader VARCHAR(20)= 'Required HC'
+	IF(@IsSTF = 1)
+		SET @RequiredHCHeader = 'STF Required HC'
+	SELECT rp.Account,Geo,[Site], ProjectId, LOB,
+	DATEADD(DAY, - (DATEPART(WEEKDAY, [Week]) - 1), [Week]) AS [Week],
+	CASE WHEN Header=@RequiredHCHeader THEN [Value] ELSE NULL END AS RequiredHC,
+	CASE WHEN Header='Available HC' THEN [Value] ELSE NULL END AS AvailableHC,
+	CASE WHEN Header='Client Lock' THEN [Value] ELSE NULL END AS ClientLock
+	FROM [dbo].RP_ReportData rpt
+	INNER JOIN [dbo].RP_Plans rp ON rpt.RPPlanId = rp.RPPlanId
+		WHERE rp.Vertical=@Vertical AND  (@Account IS NULL OR rp.Account=@Account)
+	AND [Week] >=@WeekFrom  AND  [Week] <= @WeekTo
+	AND (@BillingType IS NULL OR LOB IN(
+	  SELECT SheetName FROM RP_SheetConfigs a   
+	  INNER JOIN RP_Plans b ON a.RPPlanId = b.RPPlanId
+	  WHERE (@Accounts IS NULL OR b.Account IN(SELECT Item FROM dbo.SplitString(@Accounts, ','))) AND b.Vertical=@Vertical AND b.ReportingMode = 1 AND a.BillingModel=@BillingType
+	  ))
+	
+
+
+END
+
+
+
+
+GO
+/****** Object:  StoredProcedure [dbo].[RPDashboardHistoricalByMonth]    Script Date: 11/30/2026 9:20:11 PM ******/
+SET ANSI_NULLS ON
+GO
+SET QUOTED_IDENTIFIER ON
+GO
+CREATE PROCEDURE [dbo].[RPDashboardHistoricalByMonth]
+		@Vertical VARCHAR(25),
+        @Account VARCHAR(35) = NULL,
+        @WeekFrom DATETIME,
+        @WeekTo DATETIME,
+		@IsSTF BIT = 0,
+		@BillingType varchar(15) = NULL
+AS
+BEGIN
+    SET NOCOUNT ON;
+
+    DECLARE 
+        @MonthFrom DATETIME,
+        @MonthTo DATETIME;
+
+		--DECLARE @Vertical VARCHAR(25) ='Travel',
+  --      @Account VARCHAR(35) = 'Finnair',
+  --      @WeekFrom DATETIME='2026-06-29',
+  --      @WeekTo DATETIME='2026-09-07'
+
+
+    -- Get MonthFrom based on WeekFrom
+    SELECT TOP 1 @MonthFrom = rpt.[Month]
+    FROM [dbo].RP_ReportData rpt
+    INNER JOIN [dbo].RP_Plans rp ON rpt.RPPlanId = rp.RPPlanId 
+    WHERE rpt.[Week] = @WeekFrom 
+      AND rp.Vertical = @Vertical 
+      AND (@Account IS NULL OR rp.Account = @Account);
+
+    -- Get MonthTo based on WeekTo
+    SELECT TOP 1 @MonthTo = rpt.[Month]
+    FROM [dbo].RP_ReportData rpt
+    INNER JOIN [dbo].RP_Plans rp ON rpt.RPPlanId = rp.RPPlanId 
+    WHERE rpt.[Week] = @WeekTo 
+      AND rp.Vertical = @Vertical 
+      AND (@Account IS NULL OR rp.Account = @Account);
+
+
+    -- Final aggregated result
+ -- Final aggregated result with pivot and shrinkage calculation
+SELECT 
+    Account,
+    Geo,
+    Site,
+    ProjectId,
+    LOB,
+    [Month],
+	 AVG([Available HC]) AS AvailableHC,
+	 SUM(ISNULL([Forecasted Hours],[Volume-Forecast])) AS ForecastedHours,
+	 SUM(ISNULL([Actual Hours],[Volume-Offered])) AS [ActualHours],
+	 CASE 
+        WHEN SUM([Available HC]) > 0 
+        THEN SUM([Available HC] * [Planned Shrinkage]) /  SUM(CASE WHEN [Planned Shrinkage] IS NULL THEN 0 ELSE [Available HC] END)
+        ELSE NULL 
+    END AS PlannedShrinkage,
+    CASE 
+        WHEN SUM([Available HC]) > 0 
+        THEN SUM([Available HC] * [Actual Shrinkage]) /  SUM(CASE WHEN [Actual Shrinkage] IS NULL THEN 0 ELSE [Available HC] END)
+        ELSE NULL 
+    END AS ActualShrinkage,
+	SUM([Planned Attrition]) AS PlannedAttrition,
+	SUM([Actual Attrition]) AS ActualAttrition,
+	 CASE 
+        WHEN SUM(ISNULL([Forecasted Hours],[Volume-Forecast])) > 0 
+        THEN SUM(ISNULL([Actual Hours],[Volume-Offered])) /  SUM(ISNULL([Forecasted Hours],[Volume-Forecast]))
+        ELSE NULL 
+    END AS OTF
+
+FROM (
+    -- Pivoting Available HC and Actual Shrinkage
+    SELECT 
+        rp.Account,
+        rpt.Geo,
+        rpt.Site,
+        rpt.ProjectId,
+        rpt.LOB,
+        rpt.[Week],
+        rpt.[Month],
+        rpt.Header,
+        rpt.[Value]
+    FROM [dbo].RP_ReportData rpt
+    INNER JOIN [dbo].RP_Plans rp 
+        ON rpt.RPPlanId = rp.RPPlanId
+    WHERE rp.Vertical = @Vertical
+      AND (@Account IS NULL OR rp.Account = @Account)
+      AND rpt.[Month] >= @MonthFrom
+      AND rpt.[Month] <= @MonthTo
+	  AND rpt.[Week]<= @WeekTo
+
+
+
+) AS Source
+PIVOT (
+    MIN([Value])
+    FOR Header IN ([Available HC], [Actual Shrinkage],[Actual Attrition],[Actual Hours],[Forecasted Hours],[Planned Shrinkage],[Planned Attrition],[Volume-Offered],[Volume-Forecast])
+) AS Pivoted
+GROUP BY 
+    Account,
+    Geo,
+    Site,
+    ProjectId,
+    LOB,
+    [Month]
+ORDER BY 
+    [Month], Account;
+
+END
+
+
+
+
+
+
+GO
+/****** Object:  StoredProcedure [dbo].[RPDashboardHistoricalByMonth_Amazon]    Script Date: 11/30/2026 9:20:11 PM ******/
+SET ANSI_NULLS ON
+GO
+SET QUOTED_IDENTIFIER ON
+GO
+CREATE PROCEDURE [dbo].[RPDashboardHistoricalByMonth_Amazon]
+		@Vertical VARCHAR(25),
+        @Account VARCHAR(35) = NULL,
+        @WeekFrom DATETIME,
+        @WeekTo DATETIME,
+		@IsSTF BIT = 0,
+		@BillingType varchar(15) = NULL
+AS
+BEGIN
+    SET NOCOUNT ON;
+
+    DECLARE 
+        @MonthFrom DATETIME,
+        @MonthTo DATETIME;
+
+		--DECLARE @Vertical VARCHAR(25) ='Travel',
+  --      @Account VARCHAR(35) = NULL,
+  --      @WeekFrom DATETIME='2025-06-29',
+  --      @WeekTo DATETIME='2025-09-07'
+
+
+    -- Get MonthFrom based on WeekFrom
+    SELECT TOP 1 @MonthFrom = rpt.[Month]
+    FROM [dbo].RP_ReportData rpt
+    INNER JOIN [dbo].RP_Plans rp ON rpt.RPPlanId = rp.RPPlanId 
+    WHERE rpt.[Week] = @WeekFrom 
+      AND rp.Vertical = @Vertical 
+      AND (@Account IS NULL OR rp.Account = @Account);
+
+    -- Get MonthTo based on WeekTo
+    SELECT TOP 1 @MonthTo = rpt.[Month]
+    FROM [dbo].RP_ReportData rpt
+    INNER JOIN [dbo].RP_Plans rp ON rpt.RPPlanId = rp.RPPlanId 
+    WHERE rpt.[Week] = @WeekTo 
+      AND rp.Vertical = @Vertical 
+      AND (@Account IS NULL OR rp.Account = @Account);
+
+
+    -- Final aggregated result
+ -- Final aggregated result with pivot and shrinkage calculation
+SELECT 
+    Account,
+    Geo,
+    Site,
+    ProjectId,
+    LOB,
+    [Month],
+	 AVG([Available HC]) AS AvailableHC,
+	 SUM([Actual Hours]) AS [ActualHours],
+	 CASE 
+        WHEN SUM([Available HC]) > 0 
+           THEN SUM([Available HC] * [Planned Shrinkage]) /  SUM(CASE WHEN [Planned Shrinkage] IS NULL THEN 0 ELSE [Available HC] END)
+        ELSE NULL 
+    END AS PlannedShrinkage,
+    CASE 
+        WHEN SUM([Available HC]) > 0 
+        THEN SUM([Available HC] * [Actual Shrinkage]) /  SUM(CASE WHEN [Actual Shrinkage] IS NULL THEN 0 ELSE [Available HC] END)
+        ELSE NULL 
+    END AS ActualShrinkage,
+	SUM([Planned Attrition]) AS PlannedAttrition,
+	SUM([Actual Attrition]) AS ActualAttrition,
+	SUM([Actual Hours]) AS ActualHours,
+	SUM([Offered]) AS Offered,
+	SUM([Handled]) AS Handled,
+    CASE 
+        WHEN SUM([Available HC]) > 0 
+        THEN SUM([Available HC] * [Planned AHT]) /  SUM([Available HC])
+        ELSE NULL 
+    END AS PlannedAHT,
+	 CASE 
+        WHEN SUM([Available HC]) > 0 
+        THEN SUM([Available HC] * [Actual AHT]) /  SUM([Available HC])
+        ELSE NULL 
+    END AS ActualAHT,
+	CASE WHEN @IsSTF = 1 THEN SUM([Client Lock STF]) ELSE SUM([Client Lock]) END AS ForecastedHours,
+	CASE WHEN @IsSTF = 1 THEN AVG([STF Required HC]) ELSE AVG([Required HC]) END AS RequiredHC
+FROM (
+    -- Pivoting Available HC and Actual Shrinkage
+    SELECT 
+        rp.Account,
+        rpt.Geo,
+        rpt.Site,
+        rpt.ProjectId,
+        rpt.LOB,
+        rpt.[Week],
+        rpt.[Month],
+        rpt.Header,
+        rpt.[Value]
+    FROM [dbo].RP_ReportData rpt
+    INNER JOIN [dbo].RP_Plans rp 
+        ON rpt.RPPlanId = rp.RPPlanId
+    WHERE rp.Vertical = @Vertical
+      AND (@Account IS NULL OR rp.Account = @Account)
+      AND rpt.[Month] >= @MonthFrom
+      AND rpt.[Month] <= @MonthTo AND ISNULL([Value],0) >= 0
+	 
+) AS Source
+PIVOT (
+    MIN([Value])
+    FOR Header IN (
+	[Available HC], 
+	[Actual Shrinkage],
+	[Actual Attrition],
+	[Actual Hours],
+	[Planned Shrinkage],
+	[Planned Attrition],
+	[Client Lock STF],
+	[Client Lock],
+	[Offered],
+	[Handled],
+	[Planned AHT],
+	[Actual AHT],
+	[Required HC],
+	[STF Required HC])
+) AS Pivoted
+GROUP BY 
+    Account,
+    Geo,
+    Site,
+    ProjectId,
+    LOB,
+    [Month]
+ORDER BY 
+    [Month], Account;
+
+END
+
+
+
+
+
+
+GO
+/****** Object:  StoredProcedure [dbo].[RPDashboardHistoricalByMonth_Amazon_V1]    Script Date: 11/30/2026 9:20:11 PM ******/
+SET ANSI_NULLS ON
+GO
+SET QUOTED_IDENTIFIER ON
+GO
+CREATE PROCEDURE [dbo].[RPDashboardHistoricalByMonth_Amazon_V1]
+		@Vertical VARCHAR(25),
+        @Account VARCHAR(35) = NULL,
+        @WeekFrom DATETIME,
+        @WeekTo DATETIME,
+		@IsSTF BIT = 0,
+		@BillingType varchar(15) = NULL,
+		@Accounts VARCHAR(max) = NULL
+
+AS
+BEGIN
+    SET NOCOUNT ON;
+
+    DECLARE 
+        @MonthFrom DATETIME,
+        @MonthTo DATETIME;
+
+		--DECLARE @Vertical VARCHAR(25) ='Travel',
+  --      @Account VARCHAR(35) = NULL,
+  --      @WeekFrom DATETIME='2025-06-29',
+  --      @WeekTo DATETIME='2025-09-07'
+
+
+    -- Get MonthFrom based on WeekFrom
+    SELECT TOP 1 @MonthFrom = rpt.[Month]
+    FROM [dbo].RP_ReportData rpt
+    INNER JOIN [dbo].RP_Plans rp ON rpt.RPPlanId = rp.RPPlanId 
+    WHERE rpt.[Week] = @WeekFrom 
+      AND rp.Vertical = @Vertical 
+      AND (@Account IS NULL OR rp.Account = @Account);
+
+    -- Get MonthTo based on WeekTo
+    SELECT TOP 1 @MonthTo = rpt.[Month]
+    FROM [dbo].RP_ReportData rpt
+    INNER JOIN [dbo].RP_Plans rp ON rpt.RPPlanId = rp.RPPlanId 
+    WHERE rpt.[Week] = @WeekTo 
+      AND rp.Vertical = @Vertical 
+      AND (@Account IS NULL OR rp.Account = @Account);
+
+
+    -- Final aggregated result
+ -- Final aggregated result with pivot and shrinkage calculation
+SELECT 
+    Account,
+    Geo,
+    Site,
+    ProjectId,
+    LOB,
+    [Month],
+	 AVG([Available HC]) AS AvailableHC,
+	 SUM([Actual Hours]) AS [ActualHours],
+	 CASE 
+        WHEN SUM([Available HC]) > 0 
+           THEN SUM([Available HC] * [Planned Shrinkage]) /  SUM(CASE WHEN [Planned Shrinkage] IS NULL THEN 0 ELSE [Available HC] END)
+        ELSE NULL 
+    END AS PlannedShrinkage,
+    CASE 
+        WHEN SUM([Available HC]) > 0 
+        THEN SUM([Available HC] * [Actual Shrinkage]) /  SUM(CASE WHEN [Actual Shrinkage] IS NULL THEN 0 ELSE [Available HC] END)
+        ELSE NULL 
+    END AS ActualShrinkage,
+	SUM([Planned Attrition]) AS PlannedAttrition,
+	SUM([Actual Attrition]) AS ActualAttrition,
+	SUM([Actual Hours]) AS ActualHours,
+	SUM([Offered]) AS Offered,
+	SUM([Handled]) AS Handled,
+    CASE 
+        WHEN SUM([Available HC]) > 0 
+        THEN SUM([Available HC] * [Planned AHT]) /  SUM([Available HC])
+        ELSE NULL 
+    END AS PlannedAHT,
+	 CASE 
+        WHEN SUM([Available HC]) > 0 
+        THEN SUM([Available HC] * [Actual AHT]) /  SUM([Available HC])
+        ELSE NULL 
+    END AS ActualAHT,
+	CASE WHEN @IsSTF = 1 THEN SUM([Client Lock STF]) ELSE SUM([Client Lock]) END AS ForecastedHours,
+	CASE WHEN @IsSTF = 1 THEN AVG([STF Required HC]) ELSE AVG([Required HC]) END AS RequiredHC
+FROM (
+    -- Pivoting Available HC and Actual Shrinkage
+    SELECT 
+        rp.Account,
+        rpt.Geo,
+        rpt.Site,
+        rpt.ProjectId,
+        rpt.LOB,
+        rpt.[Week],
+        rpt.[Month],
+        rpt.Header,
+        rpt.[Value]
+    FROM [dbo].RP_ReportData rpt
+    INNER JOIN [dbo].RP_Plans rp 
+        ON rpt.RPPlanId = rp.RPPlanId
+    WHERE rp.Vertical = @Vertical
+      AND (@Account IS NULL OR rp.Account = @Account)
+      AND rpt.[Month] >= @MonthFrom
+      AND rpt.[Month] <= @MonthTo AND ISNULL([Value],0) >= 0
+	  AND (@BillingType IS NULL OR LOB IN(
+	  SELECT SheetName FROM RP_SheetConfigs a   
+	  INNER JOIN RP_Plans b ON a.RPPlanId = b.RPPlanId
+	  WHERE (@Accounts IS NULL OR b.Account IN(SELECT Item FROM dbo.SplitString(@Accounts, ','))) AND b.Vertical=@Vertical AND b.ReportingMode = 1 AND a.BillingModel=@BillingType
+	  ))
+	 
+) AS Source
+PIVOT (
+    MIN([Value])
+    FOR Header IN (
+	[Available HC], 
+	[Actual Shrinkage],
+	[Actual Attrition],
+	[Actual Hours],
+	[Planned Shrinkage],
+	[Planned Attrition],
+	[Client Lock STF],
+	[Client Lock],
+	[Offered],
+	[Handled],
+	[Planned AHT],
+	[Actual AHT],
+	[Required HC],
+	[STF Required HC])
+) AS Pivoted
+GROUP BY 
+    Account,
+    Geo,
+    Site,
+    ProjectId,
+    LOB,
+    [Month]
+ORDER BY 
+    [Month], Account;
+
+END
+
+
+
+
+
+
+GO
+/****** Object:  StoredProcedure [dbo].[RPDashboardHistoricalByMonth_V1]    Script Date: 11/30/2026 9:20:11 PM ******/
+SET ANSI_NULLS ON
+GO
+SET QUOTED_IDENTIFIER ON
+GO
+CREATE PROCEDURE [dbo].[RPDashboardHistoricalByMonth_V1]
+		@Vertical VARCHAR(25),
+        @Account VARCHAR(35) = NULL,
+        @WeekFrom DATETIME,
+        @WeekTo DATETIME,
+		@IsSTF BIT = 0,
+		@BillingType varchar(15) = NULL,
+		@Accounts VARCHAR(max) = NULL
+AS
+BEGIN
+    SET NOCOUNT ON;
+
+    DECLARE 
+        @MonthFrom DATETIME,
+        @MonthTo DATETIME;
+
+		--DECLARE @Vertical VARCHAR(25) ='Travel',
+  --      @Account VARCHAR(35) = 'Finnair',
+  --      @WeekFrom DATETIME='2026-06-29',
+  --      @WeekTo DATETIME='2026-09-07'
+
+
+    -- Get MonthFrom based on WeekFrom
+    SELECT TOP 1 @MonthFrom = rpt.[Month]
+    FROM [dbo].RP_ReportData rpt
+    INNER JOIN [dbo].RP_Plans rp ON rpt.RPPlanId = rp.RPPlanId 
+    WHERE rpt.[Week] = @WeekFrom 
+      AND rp.Vertical = @Vertical 
+      AND (@Account IS NULL OR rp.Account = @Account);
+
+    -- Get MonthTo based on WeekTo
+    SELECT TOP 1 @MonthTo = rpt.[Month]
+    FROM [dbo].RP_ReportData rpt
+    INNER JOIN [dbo].RP_Plans rp ON rpt.RPPlanId = rp.RPPlanId 
+    WHERE rpt.[Week] = @WeekTo 
+      AND rp.Vertical = @Vertical 
+      AND (@Account IS NULL OR rp.Account = @Account);
+
+
+    -- Final aggregated result
+ -- Final aggregated result with pivot and shrinkage calculation
+SELECT 
+    Account,
+    Geo,
+    Site,
+    ProjectId,
+    LOB,
+    [Month],
+	 AVG([Available HC]) AS AvailableHC,
+	 SUM(ISNULL([Forecasted Hours],[Volume-Forecast])) AS ForecastedHours,
+	 SUM(ISNULL([Actual Hours],[Volume-Offered])) AS [ActualHours],
+	 CASE 
+        WHEN SUM([Available HC]) > 0 
+        THEN SUM([Available HC] * [Planned Shrinkage]) /  SUM(CASE WHEN [Planned Shrinkage] IS NULL THEN 0 ELSE [Available HC] END)
+        ELSE NULL 
+    END AS PlannedShrinkage,
+    CASE 
+        WHEN SUM([Available HC]) > 0 
+        THEN SUM([Available HC] * [Actual Shrinkage]) /  SUM(CASE WHEN [Actual Shrinkage] IS NULL THEN 0 ELSE [Available HC] END)
+        ELSE NULL 
+    END AS ActualShrinkage,
+	SUM([Planned Attrition]) AS PlannedAttrition,
+	SUM([Actual Attrition]) AS ActualAttrition,
+	 CASE 
+        WHEN SUM(ISNULL([Forecasted Hours],[Volume-Forecast])) > 0 
+        THEN SUM(ISNULL([Actual Hours],[Volume-Offered])) /  SUM(ISNULL([Forecasted Hours],[Volume-Forecast]))
+        ELSE NULL 
+    END AS OTF
+
+FROM (
+    -- Pivoting Available HC and Actual Shrinkage
+    SELECT 
+        rp.Account,
+        rpt.Geo,
+        rpt.Site,
+        rpt.ProjectId,
+        rpt.LOB,
+        rpt.[Week],
+        rpt.[Month],
+        rpt.Header,
+        rpt.[Value]
+    FROM [dbo].RP_ReportData rpt
+    INNER JOIN [dbo].RP_Plans rp 
+        ON rpt.RPPlanId = rp.RPPlanId
+    WHERE rp.Vertical = @Vertical
+      AND (@Account IS NULL OR rp.Account = @Account)
+      AND rpt.[Month] >= @MonthFrom
+      AND rpt.[Month] <= @MonthTo
+	  AND rpt.[Week]<= @WeekTo
+	  AND (@BillingType IS NULL OR LOB IN(
+	  SELECT SheetName FROM RP_SheetConfigs a   
+	  INNER JOIN RP_Plans b ON a.RPPlanId = b.RPPlanId
+	  WHERE (@Accounts IS NULL OR b.Account IN(SELECT Item FROM dbo.SplitString(@Accounts, ','))) AND b.Vertical=@Vertical AND b.ReportingMode = 1 AND a.BillingModel=@BillingType
+	  ))
+
+
+
+) AS Source
+PIVOT (
+    MIN([Value])
+    FOR Header IN ([Available HC], [Actual Shrinkage],[Actual Attrition],[Actual Hours],[Forecasted Hours],[Planned Shrinkage],[Planned Attrition],[Volume-Offered],[Volume-Forecast])
+) AS Pivoted
+GROUP BY 
+    Account,
+    Geo,
+    Site,
+    ProjectId,
+    LOB,
+    [Month]
+ORDER BY 
+    [Month], Account;
+
+END
+
+
+
+
+
+
+GO
+/****** Object:  StoredProcedure [dbo].[RPDashboardHistoricalByWeek]    Script Date: 11/30/2026 9:20:11 PM ******/
+SET ANSI_NULLS ON
+GO
+SET QUOTED_IDENTIFIER ON
+GO
+CREATE PROCEDURE [dbo].[RPDashboardHistoricalByWeek]
+		@Vertical VARCHAR(25),
+        @Account VARCHAR(35) = NULL,
+        @WeekFrom DATETIME,
+        @WeekTo DATETIME,
+		@IsSTF BIT = 0,
+		@BillingType varchar(15) = NULL
+AS
+BEGIN
+    SET NOCOUNT ON;
+	SELECT 
+    Account,
+    Geo,
+    Site,
+    ProjectId,
+    LOB,
+    [Week],
+	[Available HC] AS AvailableHC,
+	[Planned Shrinkage] AS PlannedShrinkage,
+	[Actual Shrinkage] as ActualShrinkage,
+	[Planned Attrition] AS [PlannedAttrition],
+	[Actual Attrition] AS ActualAttrition,
+	ISNULL([Forecasted Hours],[Volume-Forecast]) AS ForecastedHours,
+	ISNULL([Actual Hours],[Volume-Offered]) AS ActualHours,
+	CASE WHEN ISNULL([Forecasted Hours],[Volume-Forecast]) > 0 THEN ISNULL([Actual Hours],[Volume-Offered])/ISNULL([Forecasted Hours],[Volume-Forecast]) ELSE NULL END AS OTF
+FROM (
+	 SELECT 
+        rp.Account,
+        rpt.Geo,
+        rpt.Site,
+        rpt.ProjectId,
+        rpt.LOB,
+        DATEADD(DAY, - (DATEPART(WEEKDAY, [Week]) - 1), rpt.[Week]) AS [Week],
+        rpt.Header,
+        rpt.[Value]
+    FROM [dbo].RP_ReportData rpt
+    INNER JOIN [dbo].RP_Plans rp 
+        ON rpt.RPPlanId = rp.RPPlanId
+    WHERE rp.Vertical = @Vertical
+      AND (@Account IS NULL OR rp.Account = @Account)
+     AND [Week] >=@WeekFrom  AND  [Week] <= @WeekTo
+	
+) AS Source
+PIVOT (
+    MIN([Value])
+    FOR Header IN ([Available HC], [Actual Shrinkage],[Actual Attrition],[Actual Hours],[Forecasted Hours],[Planned Shrinkage],[Planned Attrition],[Volume-Offered],[Volume-Forecast])
+) AS Pivoted
+
+
+END
+
+
+
+
+GO
+/****** Object:  StoredProcedure [dbo].[RPDashboardHistoricalByWeek_Amazon]    Script Date: 11/30/2026 9:20:11 PM ******/
+SET ANSI_NULLS ON
+GO
+SET QUOTED_IDENTIFIER ON
+GO
+CREATE PROCEDURE [dbo].[RPDashboardHistoricalByWeek_Amazon]
+		@Vertical VARCHAR(25),
+        @Account VARCHAR(35) = NULL,
+        @WeekFrom DATETIME,
+        @WeekTo DATETIME,
+		@IsSTF BIT = 0,
+		@BillingType varchar(15) = NULL
+AS
+BEGIN
+    SET NOCOUNT ON;
+	SELECT 
+    Account,
+    Geo,
+    Site,
+    ProjectId,
+    LOB,
+    [Week],
+	[Available HC] AS AvailableHC,
+	[Planned Shrinkage] AS PlannedShrinkage,
+	[Actual Shrinkage] as ActualShrinkage,
+	[Planned Attrition] AS [PlannedAttrition],
+	[Actual Attrition] AS ActualAttrition,
+	[Actual Hours] AS ActualHours,
+	[Offered] AS Offered,
+	[Handled] AS Handled,
+	[Planned AHT] AS PlannedAHT,
+	[Actual AHT] AS ActualAHT,
+	CASE WHEN @IsSTF = 1 THEN [Client Lock STF] ELSE [Client Lock] END AS ForecastedHours,
+	CASE WHEN @IsSTF = 1 THEN [STF Required HC] ELSE [Required HC] END AS RequiredHC
+FROM (
+	 SELECT 
+        rp.Account,
+        rpt.Geo,
+        rpt.Site,
+        rpt.ProjectId,
+        rpt.LOB,
+        DATEADD(DAY, - (DATEPART(WEEKDAY, [Week]) - 1), rpt.[Week]) AS [Week],
+        rpt.Header,
+        rpt.[Value]
+    FROM [dbo].RP_ReportData rpt
+    INNER JOIN [dbo].RP_Plans rp 
+        ON rpt.RPPlanId = rp.RPPlanId
+    WHERE rp.Vertical = @Vertical
+      AND (@Account IS NULL OR rp.Account = @Account)
+     AND [Week] >=@WeekFrom  AND  [Week] <= @WeekTo AND ISNULL([Value],0) >= 0
+	 
+) AS Source
+PIVOT (
+    MIN([Value])
+    FOR Header IN ([Available HC], [Actual Shrinkage],[Actual Attrition],[Actual Hours],[Planned Shrinkage],[Planned Attrition],[Client Lock STF],[Client Lock],[Offered],[Handled],[Planned AHT],[Actual AHT],[Required HC],[STF Required HC])
+) AS Pivoted
+
+
+END
+
+
+
+
+GO
+/****** Object:  StoredProcedure [dbo].[RPDashboardHistoricalByWeek_Amazon_V1]    Script Date: 11/30/2026 9:20:11 PM ******/
+SET ANSI_NULLS ON
+GO
+SET QUOTED_IDENTIFIER ON
+GO
+CREATE PROCEDURE [dbo].[RPDashboardHistoricalByWeek_Amazon_V1]
+		@Vertical VARCHAR(25),
+        @Account VARCHAR(35) = NULL,
+        @WeekFrom DATETIME,
+        @WeekTo DATETIME,
+		@IsSTF BIT = 0,
+		@BillingType varchar(15) = NULL,
+		@Accounts VARCHAR(max) = NULL
+AS
+BEGIN
+    SET NOCOUNT ON;
+	SELECT 
+    Account,
+    Geo,
+    Site,
+    ProjectId,
+    LOB,
+    [Week],
+	[Available HC] AS AvailableHC,
+	[Planned Shrinkage] AS PlannedShrinkage,
+	[Actual Shrinkage] as ActualShrinkage,
+	[Planned Attrition] AS [PlannedAttrition],
+	[Actual Attrition] AS ActualAttrition,
+	[Actual Hours] AS ActualHours,
+	[Offered] AS Offered,
+	[Handled] AS Handled,
+	[Planned AHT] AS PlannedAHT,
+	[Actual AHT] AS ActualAHT,
+	CASE WHEN @IsSTF = 1 THEN [Client Lock STF] ELSE [Client Lock] END AS ForecastedHours,
+	CASE WHEN @IsSTF = 1 THEN [STF Required HC] ELSE [Required HC] END AS RequiredHC
+FROM (
+	 SELECT 
+        rp.Account,
+        rpt.Geo,
+        rpt.Site,
+        rpt.ProjectId,
+        rpt.LOB,
+        DATEADD(DAY, - (DATEPART(WEEKDAY, [Week]) - 1), rpt.[Week]) AS [Week],
+        rpt.Header,
+        rpt.[Value]
+    FROM [dbo].RP_ReportData rpt
+    INNER JOIN [dbo].RP_Plans rp 
+        ON rpt.RPPlanId = rp.RPPlanId
+    WHERE rp.Vertical = @Vertical
+      AND (@Account IS NULL OR rp.Account = @Account)
+     AND [Week] >=@WeekFrom  AND  [Week] <= @WeekTo AND ISNULL([Value],0) >= 0
+	 AND (@BillingType IS NULL OR LOB IN(
+	  SELECT SheetName FROM RP_SheetConfigs a   
+	  INNER JOIN RP_Plans b ON a.RPPlanId = b.RPPlanId
+	  WHERE (@Accounts IS NULL OR b.Account IN(SELECT Item FROM dbo.SplitString(@Accounts, ','))) AND b.Vertical=@Vertical AND b.ReportingMode = 1 AND a.BillingModel=@BillingType
+	  ))
+	 
+) AS Source
+PIVOT (
+    MIN([Value])
+    FOR Header IN ([Available HC], [Actual Shrinkage],[Actual Attrition],[Actual Hours],[Planned Shrinkage],[Planned Attrition],[Client Lock STF],[Client Lock],[Offered],[Handled],[Planned AHT],[Actual AHT],[Required HC],[STF Required HC])
+) AS Pivoted
+
+
+END
+
+
+
+
+GO
+/****** Object:  StoredProcedure [dbo].[RPDashboardHistoricalByWeek_V1]    Script Date: 11/30/2026 9:20:11 PM ******/
+SET ANSI_NULLS ON
+GO
+SET QUOTED_IDENTIFIER ON
+GO
+CREATE PROCEDURE [dbo].[RPDashboardHistoricalByWeek_V1]
+		@Vertical VARCHAR(25),
+        @Account VARCHAR(35) = NULL,
+        @WeekFrom DATETIME,
+        @WeekTo DATETIME,
+		@IsSTF BIT = 0,
+		@BillingType varchar(15) = NULL,
+		@Accounts VARCHAR(max) = NULL
+AS
+BEGIN
+    SET NOCOUNT ON;
+	SELECT 
+    Account,
+    Geo,
+    Site,
+    ProjectId,
+    LOB,
+    [Week],
+	[Available HC] AS AvailableHC,
+	[Planned Shrinkage] AS PlannedShrinkage,
+	[Actual Shrinkage] as ActualShrinkage,
+	[Planned Attrition] AS [PlannedAttrition],
+	[Actual Attrition] AS ActualAttrition,
+	ISNULL([Forecasted Hours],[Volume-Forecast]) AS ForecastedHours,
+	ISNULL([Actual Hours],[Volume-Offered]) AS ActualHours,
+	CASE WHEN ISNULL([Forecasted Hours],[Volume-Forecast]) > 0 THEN ISNULL([Actual Hours],[Volume-Offered])/ISNULL([Forecasted Hours],[Volume-Forecast]) ELSE NULL END AS OTF
+FROM (
+	 SELECT 
+        rp.Account,
+        rpt.Geo,
+        rpt.Site,
+        rpt.ProjectId,
+        rpt.LOB,
+        DATEADD(DAY, - (DATEPART(WEEKDAY, [Week]) - 1), rpt.[Week]) AS [Week],
+        rpt.Header,
+        rpt.[Value]
+    FROM [dbo].RP_ReportData rpt
+    INNER JOIN [dbo].RP_Plans rp 
+        ON rpt.RPPlanId = rp.RPPlanId
+    WHERE rp.Vertical = @Vertical
+      AND (@Account IS NULL OR rp.Account = @Account)
+     AND [Week] >=@WeekFrom  AND  [Week] <= @WeekTo
+	 AND (@BillingType IS NULL OR LOB IN(
+	  SELECT SheetName FROM RP_SheetConfigs a   
+	  INNER JOIN RP_Plans b ON a.RPPlanId = b.RPPlanId
+	  WHERE (@Accounts IS NULL OR b.Account IN(SELECT Item FROM dbo.SplitString(@Accounts, ','))) AND b.Vertical=@Vertical AND b.ReportingMode = 1 AND a.BillingModel=@BillingType
+	  ))
+	
+) AS Source
+PIVOT (
+    MIN([Value])
+    FOR Header IN ([Available HC], [Actual Shrinkage],[Actual Attrition],[Actual Hours],[Forecasted Hours],[Planned Shrinkage],[Planned Attrition],[Volume-Offered],[Volume-Forecast])
+) AS Pivoted
+
+
+END
+
+
+
+
+GO
